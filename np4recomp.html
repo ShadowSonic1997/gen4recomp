@@ -1,0 +1,993 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>np4recomp — Platinum (wasm core)</title>
+<style>
+  :root {
+    --bg: #16181d; --panel: #1f232b; --panel2: #262b35; --line: #333a47;
+    --text: #e8ebf1; --dim: #9aa3b2; --accent: #4fa3ff; --bad: #e05555;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--text);
+    font: 14px/1.4 system-ui, sans-serif; overflow: hidden; }
+  #app { display: flex; flex-direction: column; height: 100%; }
+  header { display: flex; align-items: center; gap: 10px; padding: 6px 12px;
+    background: var(--panel); border-bottom: 1px solid var(--line); flex: 0 0 auto; }
+  header h1 { font-size: 14px; font-weight: 600; }
+  header .spacer { flex: 1; }
+  header .stat { color: var(--dim); font-size: 12px; white-space: pre; }
+  button { background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 4px 12px; font: inherit; cursor: pointer; }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  button:disabled { opacity: .4; cursor: default; pointer-events: none; }
+  button.primary { border-color: var(--accent); color: var(--accent); }
+  #stage { flex: 1; display: flex; align-items: center; justify-content: center;
+    position: relative; min-height: 0;
+    background: radial-gradient(1200px 600px at 50% 40%, #1c2029 0%, var(--bg) 70%); }
+  canvas#screen { image-rendering: pixelated; max-width: 100%; max-height: 100%;
+    box-shadow: 0 12px 40px rgba(0,0,0,.55); border-radius: 4px; }
+  #overlay { position: absolute; inset: 0; display: flex; flex-direction: column;
+    gap: 12px; align-items: center; justify-content: center; text-align: center;
+    padding: 24px; background: rgba(22,24,29,.72); }
+  #overlay.hidden { display: none; }
+  #overlay h2 { font-size: 18px; font-weight: 600; }
+  #overlay p { color: var(--dim); max-width: 560px; }
+  #overlay .error { color: var(--bad); }
+  footer { flex: 0 0 auto; padding: 6px 12px; background: var(--panel);
+    border-top: 1px solid var(--line); color: var(--dim); font-size: 12px;
+    display: flex; gap: 16px; flex-wrap: wrap; }
+  footer b { color: var(--text); font-weight: 600; }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    border-radius: 10px; padding: 20px 24px; min-width: 340px; max-width: 90vw; }
+  dialog::backdrop { background: rgba(0,0,0,.6); }
+  dialog h3 { font-size: 15px; margin-bottom: 10px; }
+  dialog label { display: block; margin: 10px 0 4px; color: var(--dim); font-size: 13px; }
+  dialog input[type=range] { width: 100%; }
+  dialog .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <h1>np4recomp</h1>
+    <span class="stat" id="stat"></span>
+    <span class="spacer"></span>
+    <button id="btnLoadCore">Load core (.wasm)</button>
+    <button id="btnLoadRom" disabled>Import ROM (.nds)</button>
+    <button id="btnPlay" class="primary" disabled>Play</button>
+    <button id="btnPause" disabled>Pause</button>
+    <button id="btnSave" disabled>Download .sav</button>
+    <button id="btnReset" disabled>Reset</button>
+    <button id="btnMenu" disabled>Settings</button>
+  </header>
+  <div id="stage">
+    <canvas id="screen" width="256" height="384"></canvas>
+    <div id="overlay">
+      <h2 id="ovTitle">Drop your Platinum ROM to begin</h2>
+      <p id="ovText">Load the core (the pokeplatinum.wasm built from this project), then drop a
+      Platinum (USA, Rev 1) cartridge dump onto the page. Everything runs locally
+      in this tab; nothing is uploaded.</p>
+    </div>
+  </div>
+  <footer>
+    <span><b>A/B/X/Y</b> Z X C V &middot; <b>D-pad</b> arrows/WASD &middot; <b>L/R</b> Q E &middot; <b>Start</b> Escape &middot; <b>Select</b> Tab &middot; <b>Stylus</b> mouse on the bottom screen</span>
+    <span><b>F1</b> in-game save</span>
+  </footer>
+</div>
+
+<dialog id="dlg">
+  <h3>Settings</h3>
+  <label>Music volume</label>
+  <input type="range" id="volMusic" min="0" max="256" value="256">
+  <label>Sound effects volume</label>
+  <input type="range" id="volSfx" min="0" max="256" value="256">
+  <label>3D render scale — <span id="scaleVal">1x</span> (widens the picture; applies next frame)</label>
+  <input type="range" id="optScale" min="1" max="4" value="1">
+  <label>Instant text</label>
+  <input type="checkbox" id="optText">
+  <div class="row"><button id="dlgClose" class="primary">Close</button></div>
+</dialog>
+
+<script>
+"use strict";
+/* ============================================================================
+ * np4recomp: the nativeplat runtime (core/runtime) as a browser page.
+ *
+ * The guest is the wasm32 build of the pokeplatinum PC port (one pipeline,
+ * pc/Makefile.wasm): wasm linear memory IS the DS memory map (main RAM at
+ * 0x02000000), the C is ILP32, and the page plays the role the native
+ * runtime plays after wasm2c — minus the wasm2c step, because the browser
+ * executes wasm directly.
+ *
+ * The contract is core/include/np_guest_abi.h:
+ *   imports, module "np_host": the host callbacks (fibers, vblank, cartridge,
+ *     backup chip, RTC, log, trap, soft reset, wireless, GBA slot).
+ *   imports, module "wasi_snapshot_preview1": wasi-libc's environment.
+ *   exports: memory, _start, np_fiber_entry. Global 0 is __stack_pointer.
+ *
+ * Fibers: the native runtime parks the guest on native fibers; here every
+ * fiber is a JSPI stack (WebAssembly.promising entry + Suspending imports).
+ * The driver rAF loop resumes the parked fiber once per frame; the guest
+ * parks itself at np_host_vblank. __stack_pointer is swapped by hand exactly
+ * as np_rt_switch does. Requires JSPI (Chrome/Edge 137+, Safari 27+,
+ * Firefox 153+).
+ *
+ * No emulator: the wasm body is the recompiled game itself.
+ * ========================================================================== */
+(() => {
+
+// ---------- ABI constants (np_guest_abi.h) ----------
+
+const NP_GUEST_ABI_VERSION = 2;
+const NP_FRAME_MAGIC = 0x4E504652; // 'NPFR'
+
+// np_frame_desc field offsets (all little-endian u32)
+const D = {
+  magic: 0, version: 4,
+  screen0: 8, screen1: 12, width: 16, height: 20, stride: 24,
+  frame_lo: 28, frame_hi: 32,
+  audio_ring: 36, audio_ring_frames: 40, audio_head: 44, audio_rate: 48,
+  save_size: 52, save_image: 56, save_dirty: 60,
+  status: 64,              // 16 slots
+  in_keys: 128, in_touch: 132, in_touch_x: 136, in_touch_y: 140,
+  in_lid: 144, in_quit: 148,
+  opt: 152,                // 32 slots
+  size: 312,
+};
+
+const NP_OPT = { BGM_VOLUME: 0, SE_VOLUME: 1, RENDER_SCALE: 2, WIDESCREEN: 3,
+  CAMERA_ZOOM: 4, CAMERA_TILT: 5, QUICKSAVE_SEQ: 6, RULES: 7, TEXT_INSTANT: 8 };
+const NP_STAT = { LINK_ACTIVE: 0, FIELD_READY: 1, QUICKSAVE_SEQ: 2,
+  QUICKSAVE_RESULT: 3, MAP_ID: 4, IN_BATTLE: 5, RESETS: 7 };
+
+const NP_KEY = { A: 1<<0, B: 1<<1, SELECT: 1<<2, START: 1<<3,
+  RIGHT: 1<<4, LEFT: 1<<5, UP: 1<<6, DOWN: 1<<7, R: 1<<8, L: 1<<9, X: 1<<10, Y: 1<<11 };
+
+// WASI errno values used below
+const E_BADF = 8, E_NOENT = 44;
+
+const FRAME_MS = 1000 / 59.8261;
+const PC_OPTIONS = [
+  "PC_AUDIO_SYNC=1",      // the ring is drained by the host, as on the native shell
+];
+
+// ---------- state ----------
+
+const S = {
+  compiled: null, instance: null, mem: null, dv: null, u8: null,
+  fibers: new Map(), nextFiber: 2, parked: null, current: null,
+  descAddr: 0, audioTail: 0,
+  opts: new Uint32Array(32),
+  romBytes: null, saveBytes: null, keptChip: null, resetCarry: null,
+  state: "empty", // empty | ready | running | exited | failed | reset
+  error: "",
+  keys: 0, touchDown: false, touchX: 0, touchY: 0,
+  frames: 0, fpsT: 0, fpsN: 0, fps: 0,
+  audioQueue: new Float32Array(0), audioCtx: null, audioNode: null,
+  frameDone: null, rafId: 0, acc: 0, lastT: 0,
+  quickSaveSeq: 0,
+};
+S.opts[NP_OPT.BGM_VOLUME] = 256;
+S.opts[NP_OPT.SE_VOLUME] = 256;
+S.opts[NP_OPT.RENDER_SCALE] = 1;
+S.opts[NP_OPT.CAMERA_ZOOM] = 256;
+
+// ---------- DOM ----------
+
+const $ = (id) => document.getElementById(id);
+const canvas = $("screen"), ctx = canvas.getContext("2d", { alpha: false });
+const overlay = $("overlay"), ovTitle = $("ovTitle"), ovText = $("ovText");
+const statEl = $("stat");
+const btn = { core: $("btnLoadCore"), rom: $("btnLoadRom"), play: $("btnPlay"),
+  pause: $("btnPause"), save: $("btnSave"), reset: $("btnReset"), menu: $("btnMenu") };
+const dlg = $("dlg");
+
+function showOverlay(title, text, isError) {
+  ovTitle.textContent = title;
+  ovText.textContent = text || "";
+  ovText.classList.toggle("error", !!isError);
+  overlay.classList.remove("hidden");
+}
+function hideOverlay() { overlay.classList.add("hidden"); }
+function flash(msg) {
+  showOverlay(msg, "");
+  setTimeout(() => { if (S.state === "running") hideOverlay(); }, 900);
+}
+function enableButtons() {
+  btn.rom.disabled = S.state === "empty";
+  btn.play.disabled = !(S.compiled && S.romBytes && S.state !== "running");
+  btn.pause.disabled = S.state !== "running";
+  btn.save.disabled = !S.saveBytes;
+  btn.reset.disabled = !(S.compiled && S.romBytes && S.state !== "empty");
+  btn.menu.disabled = S.state === "empty";
+}
+function setStat() {
+  const parts = [];
+  if (S.romBytes) parts.push("platinum");
+  if (S.frames) parts.push("frame " + S.frames);
+  if (S.fps) parts.push(S.fps + " fps");
+  if (S.saveBytes) parts.push("save " + (S.saveBytes.length >> 10) + " KiB");
+  if (S.state === "failed") parts.push("FAILED");
+  statEl.textContent = parts.join("  ·  ");
+}
+
+// ---------- guest memory helpers ----------
+
+function rebindViews() {
+  if (!S.mem) return;
+  if (S.u8 && S.u8.buffer === S.mem.buffer) return;
+  S.u8 = new Uint8Array(S.mem.buffer);
+  S.dv = new DataView(S.mem.buffer);
+}
+function guestRange(addr, len, what) {
+  rebindViews();
+  if (addr + len > S.mem.buffer.byteLength) {
+    throw new NPFatal(what + ": guest range 0x" + addr.toString(16) + "+0x" +
+      len.toString(16) + " is outside linear memory");
+  }
+  return addr;
+}
+function readCString(addr, max) {
+  rebindViews();
+  let end = addr;
+  const cap = max ? addr + max : S.u8.length;
+  while (end < cap && S.u8[end] !== 0) end++;
+  return new TextDecoder().decode(S.u8.subarray(addr, end));
+}
+
+class NPFatal extends Error {}
+class NPExit extends Error {
+  constructor(code) { super("guest exited with status " + code); this.exitCode = code; }
+}
+class NPReset extends Error {}
+
+function fail(msg) {
+  S.state = "failed";
+  S.error = msg;
+  console.error("[core]", msg);
+  setStat(); enableButtons();
+  if (S.frameDone) { const r = S.frameDone; S.frameDone = null; r(false); }
+  if (S.running) showOverlay("The game stopped unexpectedly", msg, true);
+}
+
+// ---------- fibers (JSPI) ----------
+
+let fiberEntryPromising = null;
+let startPromising = null;
+let jspiAvailable = typeof WebAssembly.promising === "function" &&
+                    typeof WebAssembly.Suspending === "function";
+
+function saveSp(f) {
+  rebindViews();
+  f.shadowSp = S.dv.getUint32(0, true); // global 0: __stack_pointer
+}
+function setSp(f) {
+  rebindViews();
+  S.dv.setUint32(0, f.shadowSp, true);
+}
+function newFiber(arg, shadowTop) {
+  const f = {
+    handle: S.nextFiber++, arg, shadowTop, shadowSp: shadowTop,
+    started: false, outer: null, park: null,
+  };
+  S.fibers.set(f.handle, f);
+  return f;
+}
+// Resume (or start) fiber f in its own microtask: set its shadow stack
+// pointer, then hand control back to its suspended import call.
+function scheduleResume(f) {
+  queueMicrotask(() => {
+    if (S.state !== "running") return;
+    setSp(f);
+    if (!f.started) {
+      f.started = true;
+      f.outer = fiberEntryPromising(f.arg);
+      f.outer.then(() => {
+        // np_fiber_entry never returns; treat as a contract failure.
+        if (S.state === "running") fail("fiber " + f.handle + " returned from np_fiber_entry");
+      }, (e) => {
+        if (e instanceof NPExit) {
+          S.state = "exited";
+          S.error = e.message;
+          setStat(); enableButtons();
+          if (S.frameDone) { const r = S.frameDone; S.frameDone = null; r(false); }
+        } else if (e instanceof NPReset) {
+          reboot().catch((err) => fail(String(err)));
+        } else if (e instanceof NPFatal) {
+          fail(e.message);
+        } else {
+          fail("wasm trap: " + (e && e.message ? e.message : e));
+        }
+      });
+    } else {
+      f.park(0);
+    }
+  });
+}
+
+// ---------- np_host imports ----------
+
+function hostImports() {
+  const Suspending = WebAssembly.Suspending;
+  const parkPromise = () => new Promise((resolve) => {
+    const f = S.current;
+    f.park = resolve;
+  });
+
+  return {
+    // ---- fibers ----
+    fiber_self: () => (S.current ? S.current.handle : 0),
+    fiber_create: (shadowTop, arg) => {
+      if (shadowTop === 0 || shadowTop > S.mem.buffer.byteLength || (shadowTop & 15) !== 0)
+        throw new NPFatal("fiber_create: bad shadow stack top 0x" + shadowTop.toString(16));
+      const f = newFiber(arg, shadowTop);
+      return f.handle;
+    },
+    fiber_switch: new Suspending((to) => {
+      const from = S.current;
+      const t = S.fibers.get(to);
+      if (!t) throw new NPFatal("fiber_switch: no fiber " + to);
+      if (t === from) {
+        // Switch to self: park and resume immediately (sp round-trips).
+        saveSp(from);
+        queueMicrotask(() => { setSp(from); from.park(0); });
+        return parkPromise();
+      }
+      saveSp(from);
+      S.current = t;
+      S.parked = t;
+      scheduleResume(t);
+      return parkPromise();
+    }),
+    fiber_destroy: (fiber) => {
+      const f = S.fibers.get(fiber);
+      if (!f) throw new NPFatal("fiber_destroy: no fiber " + fiber);
+      if (f === S.current) throw new NPFatal("fiber_destroy: fiber " + fiber + " is running");
+      S.fibers.delete(fiber);
+    },
+
+    // ---- frames ----
+    vblank: new Suspending((desc) => {
+      if (S.descAddr && desc !== S.descAddr)
+        throw new NPFatal("vblank: descriptor moved from 0x" + S.descAddr.toString(16) +
+          " to 0x" + desc.toString(16));
+      if ((desc & 3) !== 0)
+        throw new NPFatal("vblank: descriptor 0x" + desc.toString(16) + " is misaligned");
+      guestRange(desc, D.size, "vblank");
+      const dv = S.dv;
+      if (dv.getUint32(desc + D.magic, true) !== NP_FRAME_MAGIC ||
+          dv.getUint32(desc + D.version, true) !== NP_GUEST_ABI_VERSION)
+        throw new NPFatal("vblank: descriptor magic/version mismatch");
+      const w = dv.getUint32(desc + D.width, true), h = dv.getUint32(desc + D.height, true);
+      const stride = dv.getUint32(desc + D.stride, true);
+      const twoScreens = dv.getUint32(desc + D.screen1, true) !== 0;
+      const minW = twoScreens ? 256 : 240, minH = twoScreens ? 192 : 160;
+      if (w < minW || w > 2048 || h < minH || h > 1536 || stride < w || stride > 2048)
+        throw new NPFatal("vblank: bad screen geometry " + w + "x" + h + " stride " + stride);
+      S.descAddr = desc;
+      S.parked = S.current;
+      const r = S.frameDone; S.frameDone = null;
+      if (r) r(true);
+      return parkPromise();
+    }),
+
+    // ---- cartridge and backup ----
+    rom_size: () => (S.romBytes ? S.romBytes.length : 0),
+    rom_read: (offset, dst, len) => {
+      guestRange(dst, len, "rom_read");
+      if (offset + len > S.romBytes.length) return 0xFFFFFFFF;
+      S.u8.set(S.romBytes.subarray(offset, offset + len), dst);
+      return 0;
+    },
+    save_load: (dst, len) => {
+      guestRange(dst, len, "save_load");
+      if (S.keptChip) {
+        if (len !== S.keptChip.length)
+          throw new NPFatal("save_load: a " + len + "-byte chip after a soft reset that kept " +
+            S.keptChip.length);
+        S.u8.set(S.keptChip, dst);
+        S.keptChip = null;
+        return 1;
+      }
+      if (!S.saveBytes || S.saveBytes.length !== len) return 0;
+      S.u8.set(S.saveBytes, dst);
+      return 1;
+    },
+    save_store: (src, len) => {
+      guestRange(src, len, "save_store");
+      S.saveBytes = S.u8.slice(src, src + len);
+      setStat(); enableButtons();
+      return 0;
+    },
+
+    // ---- RTC ----
+    rtc_now: () => {
+      const secs = Math.floor(Date.now() / 1000 - 946684800);
+      return BigInt.asIntN(64, BigInt(secs));
+    },
+
+    // ---- diagnostics ----
+    log: (text, len) => {
+      guestRange(text, len, "log");
+      console.log("[core]", new TextDecoder().decode(S.u8.subarray(text, text + len)).trim());
+    },
+    trap: (text, len) => {
+      const msg = (text && len) ? readCString(guestRange(text, len, "trap"), len) : "guest trap";
+      throw new NPFatal("guest trap: " + msg);
+    },
+
+    // ---- soft reset ----
+    reset: new Suspending((carry, len) => {
+      guestRange(carry, len, "reset");
+      S.resetCarry = S.u8.slice(carry, carry + len);
+      if (S.descAddr) {
+        const ss = S.dv.getUint32(S.descAddr + D.save_size, true);
+        const si = S.dv.getUint32(S.descAddr + D.save_image, true);
+        if (ss && si) {
+          guestRange(si, ss, "reset save");
+          S.saveBytes = S.u8.slice(si, si + ss); // the chip as the console kept it
+        }
+      }
+      S.state = "reset";
+      const r = S.frameDone; S.frameDone = null;
+      if (r) r(false);
+      throw new NPReset();
+    }),
+    reset_carry: (dst, cap) => {
+      guestRange(dst, cap, "reset_carry");
+      const n = Math.min(S.resetCarry ? S.resetCarry.length : 0, cap);
+      if (n) S.u8.set(S.resetCarry.subarray(0, n), dst);
+      return S.resetCarry ? S.resetCarry.length : 0;
+    },
+
+    // ---- local wireless: off ----
+    net_self: () => 0,
+    net_send: () => 0xFFFFFFFF,
+    net_recv: () => 0,
+
+    // ---- GBA slot: empty ----
+    gba_rom_size: () => 0,
+    gba_rom_read: () => 0xFFFFFFFF,
+    gba_save_load: () => 0,
+    gba_save_store: () => 0,
+  };
+}
+
+// ---------- WASI preview1 ----------
+
+function wasiImports() {
+  const iovAt = (ptr, cb) => {
+    const p = guestRange(ptr, 8, "fd_write");
+    const buf = S.dv.getUint32(p, true), len = S.dv.getUint32(p + 4, true);
+    guestRange(buf, len, "fd_write");
+    cb(S.u8.subarray(buf, buf + len));
+  };
+  return {
+    args_sizes_get: (argcOut, bufOut) => {
+      guestRange(argcOut, 4, "args_sizes_get"); guestRange(bufOut, 4, "args_sizes_get");
+      S.dv.setUint32(argcOut, 1, true);
+      S.dv.setUint32(bufOut, 14, true); // "pokeplatinum\0"
+      return 0;
+    },
+    args_get: (argvOut, bufOut) => {
+      guestRange(argvOut, 4, "args_get"); guestRange(bufOut, 14, "args_get");
+      S.dv.setUint32(argvOut, bufOut, true);
+      S.u8.set(new TextEncoder().encode("pokeplatinum\0"), bufOut);
+      return 0;
+    },
+    environ_sizes_get: (countOut, bufOut) => {
+      guestRange(countOut, 4, "environ_sizes_get"); guestRange(bufOut, 4, "environ_sizes_get");
+      let bytes = 0;
+      for (const o of PC_OPTIONS) bytes += o.length + 1;
+      S.dv.setUint32(countOut, PC_OPTIONS.length, true);
+      S.dv.setUint32(bufOut, bytes, true);
+      return 0;
+    },
+    environ_get: (argvOut, bufOut) => {
+      guestRange(argvOut, PC_OPTIONS.length * 4, "environ_get");
+      let p = bufOut;
+      for (let i = 0; i < PC_OPTIONS.length; i++) {
+        const s = new TextEncoder().encode(PC_OPTIONS[i] + "\0");
+        guestRange(p, s.length, "environ_get");
+        S.u8.set(s, p);
+        S.dv.setUint32(argvOut + i * 4, p, true);
+        p += s.length;
+      }
+      return 0;
+    },
+    clock_time_get: (id, precision, out) => {
+      guestRange(out, 8, "clock_time_get");
+      const ns = id === 1
+        ? BigInt(Math.round(performance.now() * 1e6))
+        : BigInt(Date.now() + 11644473600000) * 1000000n; // wall: unix epoch ms -> ns
+      S.dv.setBigUint64(out, ns, true);
+      return 0;
+    },
+    fd_write: (fd, iovs, iovsLen, nwritten) => {
+      guestRange(nwritten, 4, "fd_write");
+      guestRange(iovs, iovsLen * 8, "fd_write");
+      let total = 0;
+      const chunks = [];
+      for (let i = 0; i < iovsLen; i++) {
+        iovAt(iovs + i * 8, (chunk) => { chunks.push(chunk); total += chunk.length; });
+      }
+      const text = new TextDecoder().decode(concatChunks(chunks)).trim();
+      if (text) console.log("[core:" + (fd === 2 ? "err" : "out") + "]", text);
+      S.dv.setUint32(nwritten, total, true);
+      return 0;
+    },
+    fd_read: () => E_BADF,
+    fd_close: () => 0,
+    fd_fdstat_get: (fd, out) => {
+      if (fd > 2) return E_BADF;
+      guestRange(out, 24, "fd_fdstat_get");
+      S.dv.setUint8(out, 2, true);        // character device
+      S.dv.setUint16(out + 2, 0, true);   // flags
+      S.dv.setBigUint64(out + 8, 0n, true);
+      S.dv.setBigUint64(out + 16, 0n, true);
+      return 0;
+    },
+    fd_fdstat_set_flags: () => 0,
+    fd_prestat_get: () => E_BADF,        // no preopens: no content directory
+    fd_prestat_dir_name: () => E_BADF,
+    fd_readdir: () => E_BADF,
+    fd_seek: () => E_BADF,
+    path_create_directory: () => E_NOENT,
+    path_filestat_get: () => E_NOENT,
+    path_open: () => E_NOENT,
+    proc_exit: (code) => { throw new NPExit(code); },
+    random_get: (buf, len) => {
+      guestRange(buf, len, "random_get");
+      crypto.getRandomValues(S.u8.subarray(buf, buf + len));
+      return 0;
+    },
+  };
+}
+
+function concatChunks(chunks) {
+  let n = 0;
+  for (const c of chunks) n += c.length;
+  const out = new Uint8Array(n);
+  let p = 0;
+  for (const c of chunks) { out.set(c, p); p += c.length; }
+  return out;
+}
+
+// ---------- boot / reset ----------
+
+async function instantiateCore(bytes) {
+  if (!S.compiled) S.compiled = await WebAssembly.compile(bytes);
+  const imports = WebAssembly.moduleImports(S.compiled);
+  const env = { np_host: hostImports(), wasi_snapshot_preview1: wasiImports() };
+  const provided = new Set();
+  for (const im of imports) {
+    if (!env[im.module] || typeof env[im.module][im.name] === "undefined")
+      throw new Error("missing import " + im.module + "." + im.name);
+    provided.add(im.module + "." + im.name);
+  }
+  fiberEntryPromising = WebAssembly.promising((a) => S.instance.exports.np_fiber_entry(a));
+  startPromising = WebAssembly.promising((a) => S.instance.exports._start(a));
+  S.instance = await WebAssembly.instantiate(S.compiled, env);
+  S.mem = S.instance.exports.memory;
+  rebindViews();
+
+  // Fiber table: the boot fiber is handle 1 and has already "started" in the
+  // native runtime's sense (its entry is _start, not np_fiber_entry).
+  S.fibers.clear();
+  S.nextFiber = 2;
+  const boot = { handle: 1, arg: 0, shadowTop: 0, shadowSp: 0,
+                 started: false, outer: null, park: null, isBoot: true };
+  S.fibers.set(1, boot);
+  S.descAddr = 0;
+  S.audioTail = 0;
+  S.frames = 0;
+  S.state = "ready";
+  return boot;
+}
+
+async function bootCore() {
+  const boot = await instantiateCore(S.coreBytes);
+  S.state = "running";
+  const parkedPromise = new Promise((r) => { boot.park = r; });
+  S.parked = boot;
+  setSp(boot);
+  boot.started = true;
+  boot.outer = startPromising(0);
+  boot.outer.then(() => {
+    if (S.state === "running") { S.state = "exited"; enableButtons(); setStat(); }
+  }, (e) => {
+    if (e instanceof NPExit) { S.state = "exited"; S.error = e.message; }
+    else if (e instanceof NPReset) { reboot().catch((err) => fail(String(err))); return; }
+    else if (e instanceof NPFatal) { fail(e.message); return; }
+    else { fail("wasm trap: " + (e && e.message ? e.message : e)); return; }
+    enableButtons(); setStat();
+    if (S.frameDone) { const r = S.frameDone; S.frameDone = null; r(false); }
+  });
+  return parkedPromise; // resolves when the boot fiber first parks
+}
+
+async function reboot() {
+  // Soft reset: keep the backup chip and the carry word, discard everything
+  // else, boot a fresh instance (np_rt_reboot).
+  S.keptChip = S.saveBytes ? S.saveBytes : null;
+  S.compiled = S.compiled; // reuse the module
+  S.descAddr = 0;
+  const boot = await instantiateCore(S.coreBytes);
+  S.state = "running";
+  const parkedPromise = new Promise((r) => { boot.park = r; });
+  S.parked = boot;
+  setSp(boot);
+  boot.started = true;
+  boot.outer = startPromising(0);
+  boot.outer.then(() => {}, (e) => {
+    if (!(e instanceof NPExit) && !(e instanceof NPReset) && !(e instanceof NPFatal))
+      fail("wasm trap: " + (e && e.message ? e.message : e));
+    else if (e instanceof NPFatal) fail(e.message);
+  });
+  return parkedPromise;
+}
+
+// ---------- frame driver ----------
+
+function writeDesc() {
+  if (!S.descAddr) return;
+  const dv = S.dv, d = S.descAddr;
+  dv.setUint32(d + D.in_keys, S.keys, true);
+  dv.setUint32(d + D.in_touch, S.touchDown ? 1 : 0, true);
+  dv.setUint32(d + D.in_touch_x, S.touchX, true);
+  dv.setUint32(d + D.in_touch_y, S.touchY, true);
+  dv.setUint32(d + D.in_lid, 0, true);
+  for (let i = 0; i < 32; i++) dv.setUint32(d + D.opt + i * 4, S.opts[i], true);
+}
+
+function readDesc() {
+  if (!S.descAddr) return;
+  const dv = S.dv, d = S.descAddr;
+  // A quick-save request handled by the guest bumps the reported seq.
+  S.quickSaveSeq = dv.getUint32(d + D.status + NP_STAT.QUICKSAVE_SEQ * 4, true);
+}
+
+function runOneFrame() {
+  return new Promise((resolve) => {
+    if (S.state !== "running") { resolve(false); return; }
+    S.frameDone = resolve;
+    writeDesc();
+    const f = S.parked;
+    if (!f || !S.fibers.has(f.handle)) { resolve(false); return; }
+    S.current = f;
+    scheduleResume(f);
+  });
+}
+
+async function loop(t) {
+  S.rafId = requestAnimationFrame(loop);
+  if (S.state !== "running") return;
+  if (!S.lastT) S.lastT = t;
+  S.acc += t - S.lastT;
+  S.lastT = t;
+  if (S.acc > 100) S.acc = 100;
+  let stepped = false;
+  while (S.acc >= FRAME_MS) {
+    S.acc -= FRAME_MS;
+    const ok = await runOneFrame();
+    if (!ok) { S.lastT = 0; S.acc = 0; enableButtons(); return; }
+    stepped = true;
+    presentFrame();
+    drainAudio();
+    readDesc();
+    S.frames++;
+    S.fpsN++;
+    if (t - S.fpsT > 1000) { S.fps = S.fpsN; S.fpsN = 0; S.fpsT = t; setStat(); }
+  }
+  if (!stepped) return;
+}
+
+// ---------- video ----------
+
+function presentFrame() {
+  if (!S.descAddr) return;
+  rebindViews();
+  const dv = S.dv, d = S.descAddr;
+  const w = dv.getUint32(d + D.width, true);
+  const h = dv.getUint32(d + D.height, true);
+  const stride = dv.getUint32(d + D.stride, true);
+  const s0 = dv.getUint32(d + D.screen0, true);
+  const s1 = dv.getUint32(d + D.screen1, true);
+  if (!s0 || !w || !h) return;
+  if (canvas.width !== w || canvas.height !== h * (s1 ? 2 : 1)) {
+    canvas.width = w;
+    canvas.height = h * (s1 ? 2 : 1);
+  }
+  for (let which = 0; which < 2; which++) {
+    const ptr = which === 0 ? s0 : s1;
+    if (!ptr) break;
+    if (ptr + stride * h * 4 > S.mem.buffer.byteLength) return;
+    const img = ctx.createImageData(w, h);
+    const out = new Uint32Array(img.data.buffer);
+    for (let y = 0; y < h; y++) {
+      let src = (ptr >> 2) + y * stride, dst = y * w;
+      for (let x = 0; x < w; x++) {
+        const px = S.dv.getUint32(src * 4, true);
+        // 0x00RRGGBB -> canvas ABGR (little-endian RGBA)
+        out[dst++] = (0xff000000 | (px & 0xff0000) | (px & 0xff00) | (px >> 16)) >>> 0;
+        src++;
+      }
+    }
+    ctx.putImageData(img, 0, which * h);
+  }
+}
+
+// ---------- audio ----------
+
+function ensureAudio() {
+  if (S.audioCtx) return;
+  try { S.audioCtx = new AudioContext({ sampleRate: 32728 }); }
+  catch (e) { S.audioCtx = null; return; }
+  const node = S.audioCtx.createScriptProcessor(4096, 0, 2);
+  node.onaudioprocess = (e) => {
+    const L = e.outputBuffer.getChannelData(0), R = e.outputBuffer.getChannelData(1);
+    const q = S.audioQueue;
+    const n = Math.min(q.length, L.length * 2);
+    for (let i = 0, j = 0; i < L.length; i++, j += 2) {
+      if (j < n) { L[i] = q[j]; R[i] = q[j + 1]; }
+      else { L[i] = 0; R[i] = 0; }
+    }
+    S.audioQueue = n < q.length ? q.slice(n) : new Float32Array(0);
+  };
+  node.connect(S.audioCtx.destination);
+  S.audioNode = node;
+}
+
+function drainAudio() {
+  if (!S.descAddr) return;
+  const dv = S.dv, d = S.descAddr;
+  const rate = dv.getUint32(d + D.audio_rate, true);
+  const cap = dv.getUint32(d + D.audio_ring_frames, true);
+  const ring = dv.getUint32(d + D.audio_ring, true);
+  const head = dv.getUint32(d + D.audio_head, true);
+  if (!rate || !cap || !ring) return;
+  let avail = (head - S.audioTail) >>> 0;
+  if (avail > cap) { S.audioTail = (head - cap) >>> 0; avail = cap; }
+  if (!avail) return;
+  const chunk = new Float32Array(avail * 2);
+  for (let i = 0; i < avail; i++) {
+    const off = ring + (((S.audioTail + i) & (cap - 1)) * 4);
+    const v = dv.getUint32(off, true);
+    chunk[2 * i] = ((v << 16) >> 16) / 32768;         // L: low half, int16
+    chunk[2 * i + 1] = (v >> 16) / 32768;             // R: high half
+  }
+  S.audioTail = (S.audioTail + avail) >>> 0;
+  const merged = new Float32Array(S.audioQueue.length + chunk.length);
+  merged.set(S.audioQueue); merged.set(chunk, S.audioQueue.length);
+  S.audioQueue = merged;
+}
+
+// ---------- input ----------
+
+const keymap = {
+  KeyZ: NP_KEY.A, Enter: NP_KEY.A, Space: NP_KEY.A,
+  KeyX: NP_KEY.B, Backspace: NP_KEY.B,
+  KeyC: NP_KEY.X, KeyV: NP_KEY.Y,
+  ArrowLeft: NP_KEY.LEFT, KeyA: NP_KEY.LEFT,
+  ArrowRight: NP_KEY.RIGHT, KeyD: NP_KEY.RIGHT,
+  ArrowUp: NP_KEY.UP, KeyW: NP_KEY.UP,
+  ArrowDown: NP_KEY.DOWN, KeyS: NP_KEY.DOWN,
+  KeyQ: NP_KEY.L, KeyE: NP_KEY.R,
+  Escape: NP_KEY.START,
+  Tab: NP_KEY.SELECT, ShiftLeft: NP_KEY.SELECT, ShiftRight: NP_KEY.SELECT,
+};
+
+document.addEventListener("keydown", (e) => {
+  if (e.repeat) return;
+  if (e.code === "F1") { e.preventDefault(); quickSave(); return; }
+  const k = keymap[e.code];
+  if (k) { S.keys |= k; e.preventDefault(); }
+});
+document.addEventListener("keyup", (e) => {
+  const k = keymap[e.code];
+  if (k) S.keys &= ~k;
+});
+
+function canvasPos(e) {
+  const r = canvas.getBoundingClientRect();
+  const fx = (e.clientX - r.left) / r.width;
+  const fy = (e.clientY - r.top) / r.height;
+  const x = Math.max(0, Math.min(255, Math.floor(fx * 256)));
+  const y = Math.max(0, Math.min(191, Math.floor((fy * 2 - 1) * 192)));
+  return { x, y, onBottom: fy >= 0.5 };
+}
+canvas.addEventListener("pointerdown", (e) => {
+  const p = canvasPos(e);
+  if (!p.onBottom) return;
+  S.touchDown = true; S.touchX = p.x; S.touchY = p.y;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!S.touchDown) return;
+  const p = canvasPos(e);
+  S.touchX = p.x; S.touchY = p.y;
+});
+const lift = () => { S.touchDown = false; };
+canvas.addEventListener("pointerup", lift);
+canvas.addEventListener("pointercancel", lift);
+
+// ---------- transport ----------
+
+btn.play.addEventListener("click", async () => {
+  if (!S.compiled || !S.romBytes) return;
+  if (S.state === "running") return;
+  ensureAudio();
+  if (S.audioCtx && S.audioCtx.state === "suspended") await S.audioCtx.resume();
+  hideOverlay();
+  if (S.state === "ready" && !S.descAddr) {
+    try {
+      await bootCore();
+      S.running = true;
+      S.lastT = 0; S.acc = 0;
+      enableButtons();
+      S.rafId = requestAnimationFrame(loop);
+    } catch (e) {
+      showOverlay("Could not boot the game", String(e.message || e), true);
+    }
+    return;
+  }
+  // Resuming after a pause is not possible across a reload; re-boot instead.
+  S.state = "ready";
+  btn.play.click();
+});
+btn.pause.addEventListener("click", () => {
+  if (S.state !== "running") return;
+  cancelAnimationFrame(S.rafId);
+  S.state = "ready";
+  flushSave();
+  enableButtons(); setStat();
+  showOverlay("Paused", "Press Play to reboot the game from its last save.");
+});
+btn.save.addEventListener("click", () => {
+  if (!S.saveBytes) return;
+  const blob = new Blob([S.saveBytes], { type: "application/octet-stream" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "platinum.sav";
+  a.click();
+  URL.revokeObjectURL(a.href);
+  flash("Save downloaded");
+});
+btn.reset.addEventListener("click", async () => {
+  if (!S.compiled || !S.romBytes) return;
+  cancelAnimationFrame(S.rafId);
+  S.keptChip = S.saveBytes || null;
+  S.resetCarry = null;
+  try {
+    await instantiateCore(S.coreBytes);
+    await bootCore();
+    S.lastT = 0; S.acc = 0;
+    enableButtons();
+    S.rafId = requestAnimationFrame(loop);
+    flash("Reset");
+  } catch (e) {
+    showOverlay("Could not restart the game", String(e.message || e), true);
+  }
+});
+
+function quickSave() {
+  if (S.state !== "running" || !S.descAddr) return;
+  S.opts[NP_OPT.QUICKSAVE_SEQ]++;
+}
+
+function flushSave() {
+  // The chip image in the descriptor, when dirty, is newer than the last
+  // store the guest made (np_core_save_flush).
+  if (!S.descAddr) return;
+  rebindViews();
+  const dv = S.dv, d = S.descAddr;
+  const dirty = dv.getUint32(d + D.save_dirty, true);
+  const size = dv.getUint32(d + D.save_size, true);
+  const image = dv.getUint32(d + D.save_image, true);
+  if (dirty && size && image) {
+    guestRange(image, size, "save flush");
+    S.saveBytes = S.u8.slice(image, image + size);
+    dv.setUint32(d + D.save_dirty, 0, true);
+    setStat(); enableButtons();
+  }
+}
+window.addEventListener("beforeunload", flushSave);
+document.addEventListener("visibilitychange", () => { if (document.hidden) flushSave(); });
+
+// ---------- file loading ----------
+
+function pickFile(ext, cb) {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = ext;
+  input.onchange = () => { if (input.files && input.files[0]) cb(input.files[0]); };
+  input.click();
+}
+
+async function loadCoreFile(f) {
+  try {
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    S.coreBytes = bytes;
+    S.compiled = await WebAssembly.compile(bytes);
+    btn.rom.disabled = false;
+    btn.play.disabled = !S.romBytes;
+    btn.menu.disabled = false;
+    btn.reset.disabled = !S.romBytes;
+    hideOverlay();
+    showOverlay("Core loaded", "Now drop a Platinum (USA, Rev 1) .nds cartridge dump onto the page.");
+  } catch (e) {
+    showOverlay("Could not load the core", String(e.message || e), true);
+  }
+}
+function loadRomFile(f) {
+  f.arrayBuffer().then((buf) => {
+    S.romBytes = new Uint8Array(buf);
+    enableButtons();
+    hideOverlay();
+  });
+}
+
+btn.core.addEventListener("click", () => pickFile(".wasm", loadCoreFile));
+btn.rom.addEventListener("click", () => pickFile(".nds", loadRomFile));
+
+document.addEventListener("dragover", (e) => e.preventDefault());
+document.addEventListener("drop", (e) => {
+  e.preventDefault();
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!f) return;
+  const name = f.name.toLowerCase();
+  if (name.endsWith(".wasm")) loadCoreFile(f);
+  else if (name.endsWith(".nds")) loadRomFile(f);
+  else if (name.endsWith(".sav")) {
+    f.arrayBuffer().then((b) => {
+      S.saveBytes = new Uint8Array(b);
+      enableButtons();
+      flash("Save file loaded — Play boots it");
+    });
+  }
+});
+
+// ---------- settings ----------
+
+btn.menu.addEventListener("click", () => dlg.showModal());
+$("dlgClose").addEventListener("click", () => dlg.close());
+$("volMusic").addEventListener("input", (e) => { S.opts[NP_OPT.BGM_VOLUME] = +e.target.value; });
+$("volSfx").addEventListener("input", (e) => { S.opts[NP_OPT.SE_VOLUME] = +e.target.value; });
+$("optScale").addEventListener("input", (e) => {
+  $("scaleVal").textContent = e.target.value + "x";
+  S.opts[NP_OPT.RENDER_SCALE] = +e.target.value;
+});
+$("optText").addEventListener("change", (e) => {
+  S.opts[NP_OPT.TEXT_INSTANT] = e.target.checked ? 1 : 0;
+});
+
+// ---------- startup ----------
+
+enableButtons();
+setStat();
+if (!jspiAvailable) {
+  btn.core.disabled = true;
+  showOverlay("This browser cannot run the core yet",
+    "The core's fibers need WebAssembly stack switching (JSPI). Use Chrome or Edge 137+ " +
+    "(May 2025 or newer), Safari 27+, or Firefox 153+. No plugin or download fixes an older browser.",
+    true);
+} else {
+  showOverlay("Drop your Platinum ROM to begin",
+    "Load the core (pokeplatinum.wasm), then drop a Platinum (USA, Rev 1) cartridge dump " +
+    "onto the page. Everything runs locally in this tab; nothing is uploaded.");
+}
+
+// Expose for the Node smoke test (no DOM there; the DOM guards above it).
+if (typeof window === "undefined") {
+  globalThis.__npTest = {
+    S, bootCore, runOneFrame, presentFrame, drainAudio, fail,
+    instantiateCore, NP_FRAME_MAGIC, D, jspiAvailable,
+  };
+}
+
+})();
+</script>
+</body>
+</html>
