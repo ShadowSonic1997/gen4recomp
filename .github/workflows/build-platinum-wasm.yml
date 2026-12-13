@@ -1,0 +1,83 @@
+name: Build Platinum WebAssembly core
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Download repository source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install compilation tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            bison flex g++ gcc-arm-none-eabi \
+            binutils-arm-none-eabi git make ninja-build \
+            pkg-config python3 wget xz-utils libpng-dev \
+            binutils gcc-multilib libc6-dev-i386 \
+            curl ca-certificates libtinfo6
+
+      - name: Download and verify WebAssembly compilers
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/toolchains
+          cd .cache/toolchains
+
+          curl -fL --retry 3 -o wasi-sdk.tar.gz \
+            https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz
+
+          curl -fL --retry 3 -o wabt.tar.gz \
+            https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-linux-x64.tar.gz
+
+          printf '%s\n' \
+            'b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4  wasi-sdk.tar.gz' \
+            '84895407a6bbb80e918f33b16b2fb2206021c150b6bc9ff6f761263a745ab131  wabt.tar.gz' \
+            | sha256sum -c -
+
+          tar -xzf wasi-sdk.tar.gz
+          tar -xzf wabt.tar.gz
+          ln -sfn wasi-sdk-34.0-x86_64-linux wasi-sdk
+          ln -sfn wabt-1.0.42 wabt
+          rm wasi-sdk.tar.gz wabt.tar.gz
+
+      - name: Generate Platinum assets and symbol map
+        working-directory: games/platinum
+        run: |
+          set -euo pipefail
+          make BUILD=build/rom -j2
+
+      - name: Compile Platinum WebAssembly core
+        working-directory: games/platinum
+        run: |
+          set -euo pipefail
+          make -f pc/Makefile.wasm -j2
+          test -s build/pc-wasm/pokeplatinum.wasm
+
+      - name: Validate WebAssembly file
+        run: |
+          set -euo pipefail
+          .cache/toolchains/wabt/bin/wasm-validate \
+            games/platinum/build/pc-wasm/pokeplatinum.wasm
+
+      - name: Make core available to download
+        uses: actions/upload-artifact@v4
+        with:
+          name: platinum-wasm-core
+          path: games/platinum/build/pc-wasm/pokeplatinum.wasm
+          if-no-files-found: error
+          retention-days: 7
