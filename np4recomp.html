@@ -559,7 +559,7 @@ function concatChunks(chunks) {
 
 async function instantiateCore(bytes) {
   if (!S.compiled) S.compiled = await WebAssembly.compile(bytes);
-  const imports = WebAssembly.moduleImports(S.compiled);
+  const imports = WebAssembly.Module.imports(S.compiled);
   const env = { np_host: hostImports(), wasi_snapshot_preview1: wasiImports() };
   const provided = new Set();
   for (const im of imports) {
@@ -567,9 +567,9 @@ async function instantiateCore(bytes) {
       throw new Error("missing import " + im.module + "." + im.name);
     provided.add(im.module + "." + im.name);
   }
-  fiberEntryPromising = WebAssembly.promising((a) => S.instance.exports.np_fiber_entry(a));
-  startPromising = WebAssembly.promising((a) => S.instance.exports._start(a));
   S.instance = await WebAssembly.instantiate(S.compiled, env);
+  fiberEntryPromising = WebAssembly.promising(S.instance.exports.np_fiber_entry);
+  startPromising = WebAssembly.promising(S.instance.exports._start);
   S.mem = S.instance.exports.memory;
   rebindViews();
 
@@ -592,6 +592,7 @@ async function bootCore() {
   S.state = "running";
   const parkedPromise = new Promise((r) => { boot.park = r; });
   S.parked = boot;
+  S.current = boot;
   setSp(boot);
   boot.started = true;
   boot.outer = startPromising(0);
@@ -618,6 +619,7 @@ async function reboot() {
   S.state = "running";
   const parkedPromise = new Promise((r) => { boot.park = r; });
   S.parked = boot;
+  S.current = boot;
   setSp(boot);
   boot.started = true;
   boot.outer = startPromising(0);
