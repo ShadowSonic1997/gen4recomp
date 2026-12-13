@@ -149,6 +149,9 @@ const NP_KEY = { A: 1<<0, B: 1<<1, SELECT: 1<<2, START: 1<<3,
 const E_BADF = 8, E_NOENT = 44;
 
 const FRAME_MS = 1000 / 59.8261;
+const PLATINUM_USA_REV1_SHA1 = "0862ec35b24de5c7e2dcb88c9eea0873110d755c";
+const REG_IME = 0x04000208;
+const REG_IE = 0x04000210;
 const PC_OPTIONS = [
   "PC_AUDIO_SYNC=1",      // the ring is drained by the host, as on the native shell
 ];
@@ -158,7 +161,7 @@ const PC_OPTIONS = [
 const S = {
   compiled: null, instance: null, mem: null, dv: null, u8: null,
   fibers: new Map(), nextFiber: 2, parked: null, current: null,
-  descAddr: 0, audioTail: 0,
+  coreBytes: null, descAddr: 0, audioTail: 0,
   opts: new Uint32Array(32),
   romBytes: null, saveBytes: null, keptChip: null, resetCarry: null,
   state: "empty", // empty | ready | running | exited | failed | reset
@@ -236,6 +239,12 @@ function readCString(addr, max) {
   while (end < cap && S.u8[end] !== 0) end++;
   return new TextDecoder().decode(S.u8.subarray(addr, end));
 }
+function enableVblankInterrupt() {
+  guestRange(REG_IME, 4, "interrupt setup");
+  guestRange(REG_IE, 4, "interrupt setup");
+  S.dv.setUint32(REG_IME, 1, true);
+  S.dv.setUint32(REG_IE, 1, true);
+}
 
 class NPFatal extends Error {}
 class NPExit extends Error {
@@ -249,7 +258,7 @@ function fail(msg) {
   console.error("[core]", msg);
   setStat(); enableButtons();
   if (S.frameDone) { const r = S.frameDone; S.frameDone = null; r(false); }
-  if (S.running) showOverlay("The game stopped unexpectedly", msg, true);
+  showOverlay("The game stopped unexpectedly", msg, true);
 }
 
 // ---------- fibers (JSPI) ----------
@@ -572,6 +581,7 @@ async function instantiateCore(bytes) {
   startPromising = WebAssembly.promising(S.instance.exports._start);
   S.mem = S.instance.exports.memory;
   rebindViews();
+  enableVblankInterrupt();
 
   // Fiber table: the boot fiber is handle 1 and has already "started" in the
   // native runtime's sense (its entry is _start, not np_fiber_entry).
@@ -590,7 +600,6 @@ async function instantiateCore(bytes) {
 async function bootCore() {
   const boot = await instantiateCore(S.coreBytes);
   S.state = "running";
-  const parkedPromise = new Promise((r) => { boot.park = r; });
   S.parked = boot;
   S.current = boot;
   setSp(boot);
@@ -606,7 +615,7 @@ async function bootCore() {
     enableButtons(); setStat();
     if (S.frameDone) { const r = S.frameDone; S.frameDone = null; r(false); }
   });
-  return parkedPromise; // resolves when the boot fiber first parks
+  return boot;
 }
 
 async function reboot() {
@@ -617,7 +626,6 @@ async function reboot() {
   S.descAddr = 0;
   const boot = await instantiateCore(S.coreBytes);
   S.state = "running";
-  const parkedPromise = new Promise((r) => { boot.park = r; });
   S.parked = boot;
   S.current = boot;
   setSp(boot);
@@ -628,7 +636,7 @@ async function reboot() {
       fail("wasm trap: " + (e && e.message ? e.message : e));
     else if (e instanceof NPFatal) fail(e.message);
   });
-  return parkedPromise;
+  return boot;
 }
 
 // ---------- frame driver ----------
@@ -826,7 +834,7 @@ btn.play.addEventListener("click", async () => {
   if (S.state === "ready" && !S.descAddr) {
     try {
       await bootCore();
-      S.running = true;
+      
       S.lastT = 0; S.acc = 0;
       enableButtons();
       S.rafId = requestAnimationFrame(loop);
@@ -923,12 +931,25 @@ async function loadCoreFile(f) {
     showOverlay("Could not load the core", String(e.message || e), true);
   }
 }
-function loadRomFile(f) {
-  f.arrayBuffer().then((buf) => {
-    S.romBytes = new Uint8Array(buf);
+async function loadRomFile(f) {
+  try {
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    const digest = await crypto.subtle.digest("SHA-1", bytes);
+    const hash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+    if (hash !== PLATINUM_USA_REV1_SHA1) {
+      S.romBytes = null;
+      enableButtons();
+      showOverlay("Unsupported ROM", "This player requires the Platinum USA Rev. 1 cartridge dump.", true);
+      return;
+    }
+    S.romBytes = bytes;
     enableButtons();
     hideOverlay();
-  });
+  } catch (e) {
+    S.romBytes = null;
+    enableButtons();
+    showOverlay("Could not load the ROM", String(e.message || e), true);
+  }
 }
 
 btn.core.addEventListener("click", () => pickFile(".wasm", loadCoreFile));
