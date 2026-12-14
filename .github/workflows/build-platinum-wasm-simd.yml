@@ -1,0 +1,156 @@
+name: Build Platinum WebAssembly core (browser-optimized, SIMD)
+
+# Browser-only build of the Platinum wasm core.
+#
+# Differences from build-platinum-wasm.yml:
+#   * -msimd128 on pc/hw (the software 3D rasterizer, 2D engine, mixer) so
+#     clang can auto-vectorize the per-pixel loops. Optionally on game code too.
+#   * Verifies SIMD instructions actually ended up in the module.
+#
+# Use the result ONLY in the browser player. pc/Makefile.wasm leaves SIMD off
+# on purpose because the wasm2c/native runtime would have to support it.
+# Every Chromebook running a current Chrome supports wasm SIMD.
+
+on:
+  workflow_dispatch:
+    inputs:
+      simd_scope:
+        description: "Where to enable wasm SIMD"
+        type: choice
+        default: hw
+        options:
+          - hw        # pc/hw only (rasterizer etc.) - safest
+          - all       # pc/hw + game code
+          - none      # baseline build, for A/B comparison
+      hw_opt:
+        description: "Optimization level for pc/hw"
+        type: choice
+        default: "-O3"
+        options:
+          - "-O3"
+          - "-O2"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Download repository source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install compilation tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y \
+            bison flex g++ gcc-arm-none-eabi \
+            binutils-arm-none-eabi git make ninja-build \
+            pkg-config python3 wget xz-utils libpng-dev \
+            binutils gcc-multilib libc6-dev-i386 \
+            curl ca-certificates libtinfo6
+
+      - name: Download and verify WebAssembly compilers
+        run: |
+          set -euo pipefail
+          mkdir -p .cache/toolchains
+          cd .cache/toolchains
+
+          curl -fL --retry 3 -o wasi-sdk.tar.gz \
+            https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz
+          curl -fL --retry 3 -o wabt.tar.gz \
+            https://github.com/WebAssembly/wabt/releases/download/1.0.42/wabt-1.0.42-linux-x64.tar.gz
+
+          printf '%s\n' \
+            'b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4  wasi-sdk.tar.gz' \
+            '84895407a6bbb80e918f33b16b2fb2206021c150b6bc9ff6f761263a745ab131  wabt.tar.gz' \
+            | sha256sum -c -
+
+          tar -xzf wasi-sdk.tar.gz
+          tar -xzf wabt.tar.gz
+          ln -sfn wasi-sdk-34.0-x86_64-linux wasi-sdk
+          ln -sfn wabt-1.0.42 wabt
+          rm wasi-sdk.tar.gz wabt.tar.gz
+
+      - name: Generate Platinum assets and symbol map
+        working-directory: games/platinum
+        run: |
+          set -euo pipefail
+          make BUILD=build/rom -j"$(nproc)"
+
+      - name: Choose compiler flags
+        id: flags
+        env:
+          SCOPE: ${{ inputs.simd_scope }}
+          HW_LEVEL: ${{ inputs.hw_opt }}
+        run: |
+          set -euo pipefail
+          # Makefile.wasm defaults: OPT := -O2, HW_OPT := -O3.
+          # Variables given on the make command line override := assignments.
+          game_opt="-O2"
+          hw_opt="$HW_LEVEL"
+          case "$SCOPE" in
+            hw)   hw_opt="$hw_opt -msimd128" ;;
+            all)  hw_opt="$hw_opt -msimd128"; game_opt="$game_opt -msimd128" ;;
+            none) ;;
+            *) echo "unknown scope: $SCOPE" >&2; exit 1 ;;
+          esac
+          echo "game_opt=$game_opt" >> "$GITHUB_OUTPUT"
+          echo "hw_opt=$hw_opt"     >> "$GITHUB_OUTPUT"
+          echo "OPT=$game_opt  HW_OPT=$hw_opt"
+
+      - name: Compile Platinum WebAssembly core
+        working-directory: games/platinum
+        env:
+          GAME_OPT: ${{ steps.flags.outputs.game_opt }}
+          HW_OPT_FLAGS: ${{ steps.flags.outputs.hw_opt }}
+        run: |
+          set -euo pipefail
+          make -f pc/Makefile.wasm -j"$(nproc)" \
+            OPT="$GAME_OPT" \
+            HW_OPT="$HW_OPT_FLAGS"
+          test -s build/pc-wasm/pokeplatinum.wasm
+
+      - name: Validate WebAssembly file
+        run: |
+          set -euo pipefail
+          .cache/toolchains/wabt/bin/wasm-validate --enable-all \
+            games/platinum/build/pc-wasm/pokeplatinum.wasm
+
+      - name: Confirm SIMD is present
+        if: inputs.simd_scope != 'none'
+        run: |
+          set -euo pipefail
+          wasm=games/platinum/build/pc-wasm/pokeplatinum.wasm
+          count=$(.cache/toolchains/wabt/bin/wasm-objdump -d --enable-all "$wasm" \
+                  | grep -cE '\b(v128|[if](8|16|32|64)x[0-9]+)\.' || true)
+          echo "SIMD instructions in module: $count"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::No SIMD instructions found - the flags did not apply."
+            exit 1
+          fi
+          echo "### SIMD instructions: $count" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Rename output
+        run: |
+          set -euo pipefail
+          cp games/platinum/build/pc-wasm/pokeplatinum.wasm \
+             "pokeplatinum-${{ inputs.simd_scope }}.wasm"
+          ls -l pokeplatinum-*.wasm
+
+      - name: Make core available to download
+        uses: actions/upload-artifact@v4
+        with:
+          name: platinum-wasm-core-${{ inputs.simd_scope }}
+          path: pokeplatinum-${{ inputs.simd_scope }}.wasm
+          if-no-files-found: error
+          retention-days: 7
