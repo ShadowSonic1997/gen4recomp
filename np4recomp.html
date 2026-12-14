@@ -46,6 +46,16 @@
   dialog label { display: block; margin: 10px 0 4px; color: var(--dim); font-size: 13px; }
   dialog input[type=range] { width: 100%; }
   dialog .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 16px; }
+  dialog .row .left { margin-right: auto; }
+  #keysGrid { display: grid; grid-template-columns: auto 1fr 1fr; gap: 6px 12px;
+    align-items: center; margin-top: 8px; }
+  #keysGrid .head { color: var(--dim); font-size: 12px; }
+  #keysGrid .act { font-size: 13px; font-weight: 600; }
+  #keysGrid .slot { display: flex; gap: 4px; }
+  #keysGrid .key { flex: 1; min-width: 104px; text-align: center; }
+  #keysGrid .key.listening { border-color: var(--accent); color: var(--accent); background: var(--bg); }
+  #keysGrid .clr { padding-left: 8px; padding-right: 8px; }
+  #keysMsg { min-height: 1.4em; margin-top: 10px; color: var(--dim); font-size: 12px; }
 </style>
 </head>
 <body>
@@ -60,6 +70,7 @@
     <button id="btnPause" disabled>Pause</button>
     <button id="btnSave" disabled>Download .sav</button>
     <button id="btnReset" disabled>Reset</button>
+    <button id="btnKeys">Controls</button>
     <button id="btnMenu" disabled>Settings</button>
   </header>
   <div id="stage">
@@ -72,7 +83,7 @@
     </div>
   </div>
   <footer>
-    <span><b>A/B/X/Y</b> Z X C V &middot; <b>D-pad</b> arrows/WASD &middot; <b>L/R</b> Q E &middot; <b>Start</b> Escape &middot; <b>Select</b> Tab &middot; <b>Stylus</b> mouse on the bottom screen</span>
+    <span id="ctlHint"></span>
     <span><b>F1</b> in-game save</span>
   </footer>
 </div>
@@ -87,7 +98,20 @@
   <input type="range" id="optScale" min="1" max="4" value="1">
   <label>Instant text</label>
   <input type="checkbox" id="optText">
+  <label>Video diagnostics (logs display registers to the console once a second)</label>
+  <input type="checkbox" id="optDiag">
   <div class="row"><button id="dlgClose" class="primary">Close</button></div>
+</dialog>
+
+<dialog id="dlgKeys" aria-labelledby="keysTitle">
+  <h3 id="keysTitle">Controls</h3>
+  <p style="color: var(--dim); font-size: 13px;">Click a slot, then press the key you want. F1 is reserved for in-game save.</p>
+  <div id="keysGrid"></div>
+  <p id="keysMsg" role="status" aria-live="polite"></p>
+  <div class="row">
+    <button id="keysReset" class="left">Reset to defaults</button>
+    <button id="keysClose" class="primary">Done</button>
+  </div>
 </dialog>
 
 <script>
@@ -171,6 +195,7 @@ const S = {
   audioQueue: new Float32Array(0), audioCtx: null, audioNode: null,
   frameDone: null, rafId: 0, acc: 0, lastT: 0,
   quickSaveSeq: 0,
+  diag: false,
 };
 S.opts[NP_OPT.BGM_VOLUME] = 256;
 S.opts[NP_OPT.SE_VOLUME] = 256;
@@ -268,13 +293,65 @@ let startPromising = null;
 let jspiAvailable = typeof WebAssembly.promising === "function" &&
                     typeof WebAssembly.Suspending === "function";
 
+// __stack_pointer is wasm global 0, not linear memory. pokeplatinum.wasm does
+// not export it, so withStackPointerExport() adds the export at load time.
 function saveSp(f) {
-  rebindViews();
-  f.shadowSp = S.dv.getUint32(0, true); // global 0: __stack_pointer
+  f.shadowSp = S.instance.exports.__stack_pointer.value >>> 0;
 }
 function setSp(f) {
-  rebindViews();
-  S.dv.setUint32(0, f.shadowSp, true);
+  S.instance.exports.__stack_pointer.value = f.shadowSp | 0;
+}
+
+function withStackPointerExport(bytes) {
+  let p = 8;
+  const leb = () => {
+    let r = 0, s = 0, x;
+    do { x = bytes[p++]; r |= (x & 0x7f) << s; s += 7; } while (x & 0x80);
+    return r >>> 0;
+  };
+  const encLeb = (v) => {
+    const out = [];
+    do { let x = v & 0x7f; v >>>= 7; if (v) x |= 0x80; out.push(x); } while (v);
+    return out;
+  };
+  let globalOk = false, exportStart = -1, exportEnd = -1, exportBody = -1;
+  while (p < bytes.length) {
+    const secStart = p;
+    const id = bytes[p++];
+    const size = leb();
+    const body = p;
+    if (id === 6) {
+      leb();
+      if (bytes[p] === 0x7f && bytes[p + 1] === 1) globalOk = true;
+    } else if (id === 7) {
+      exportStart = secStart; exportBody = body; exportEnd = body + size;
+    }
+    p = body + size;
+  }
+  if (!globalOk) throw new Error("core: global 0 is not a mutable i32 __stack_pointer");
+  if (exportStart < 0) throw new Error("core: no export section");
+
+  p = exportBody;
+  const count = leb();
+  const entriesStart = p;
+  for (let i = 0; i < count; i++) {
+    const len = leb();
+    const name = new TextDecoder().decode(bytes.subarray(p, p + len));
+    if (name === "__stack_pointer") return bytes;
+    p += len + 1;
+    leb();
+  }
+  const entries = bytes.subarray(entriesStart, exportEnd);
+
+  const name = new TextEncoder().encode("__stack_pointer");
+  const extra = [...encLeb(name.length), ...name, 0x03, 0x00];
+  const newBody = [...encLeb(count + 1), ...entries, ...extra];
+  const section = [7, ...encLeb(newBody.length), ...newBody];
+  const out = new Uint8Array(exportStart + section.length + (bytes.length - exportEnd));
+  out.set(bytes.subarray(0, exportStart), 0);
+  out.set(section, exportStart);
+  out.set(bytes.subarray(exportEnd), exportStart + section.length);
+  return out;
 }
 function newFiber(arg, shadowTop) {
   const f = {
@@ -320,8 +397,9 @@ function scheduleResume(f) {
 
 function hostImports() {
   const Suspending = WebAssembly.Suspending;
-  const parkPromise = () => new Promise((resolve) => {
-    const f = S.current;
+  // The resolver belongs to the fiber that is suspending, which must be named
+  // explicitly: fiber_switch has already moved S.current to the target.
+  const parkPromise = (f) => new Promise((resolve) => {
     f.park = resolve;
   });
 
@@ -341,14 +419,16 @@ function hostImports() {
       if (t === from) {
         // Switch to self: park and resume immediately (sp round-trips).
         saveSp(from);
+        const p = parkPromise(from);
         queueMicrotask(() => { setSp(from); from.park(0); });
-        return parkPromise();
+        return p;
       }
       saveSp(from);
+      const p = parkPromise(from);
       S.current = t;
       S.parked = t;
       scheduleResume(t);
-      return parkPromise();
+      return p;
     }),
     fiber_destroy: (fiber) => {
       const f = S.fibers.get(fiber);
@@ -376,10 +456,13 @@ function hostImports() {
       if (w < minW || w > 2048 || h < minH || h > 1536 || stride < w || stride > 2048)
         throw new NPFatal("vblank: bad screen geometry " + w + "x" + h + " stride " + stride);
       S.descAddr = desc;
-      S.parked = S.current;
+      const self = S.current;
+      S.parked = self;
+      saveSp(self);
+      const p = parkPromise(self);
       const r = S.frameDone; S.frameDone = null;
       if (r) r(true);
-      return parkPromise();
+      return p;
     }),
 
     // ---- cartridge and backup ----
@@ -587,7 +670,10 @@ async function instantiateCore(bytes) {
   // native runtime's sense (its entry is _start, not np_fiber_entry).
   S.fibers.clear();
   S.nextFiber = 2;
-  const boot = { handle: 1, arg: 0, shadowTop: 0, shadowSp: 0,
+  if (!S.instance.exports.__stack_pointer)
+    throw new Error("core does not export __stack_pointer");
+  const bootSp = S.instance.exports.__stack_pointer.value >>> 0;
+  const boot = { handle: 1, arg: 0, shadowTop: bootSp, shadowSp: bootSp,
                  started: false, outer: null, park: null, isBoot: true };
   S.fibers.set(1, boot);
   S.descAddr = 0;
@@ -689,12 +775,43 @@ async function loop(t) {
     readDesc();
     S.frames++;
     S.fpsN++;
-    if (t - S.fpsT > 1000) { S.fps = S.fpsN; S.fpsN = 0; S.fpsT = t; setStat(); }
+    if (t - S.fpsT > 1000) { S.fps = S.fpsN; S.fpsN = 0; S.fpsT = t; setStat(); videoDiag(); }
   }
   if (!stepped) return;
 }
 
 // ---------- video ----------
+
+// Once a second: what the guest's display registers say and whether the two
+// surfaces hold anything but black. On wasm the DS IO block is plain linear
+// memory at 0x04000000 (pc_gpu2d.c's G2D_HOST is the identity there).
+function videoDiag() {
+  if (!S.diag || !S.descAddr || !S.mem) return;
+  rebindViews();
+  const dv = S.dv, d = S.descAddr, len = S.mem.buffer.byteLength;
+  const rd = (a) => (a + 4 <= len ? dv.getUint32(a, true) >>> 0 : NaN);
+  const hex = (v) => (Number.isNaN(v) ? "n/a" : "0x" + v.toString(16).padStart(8, "0"));
+  const w = rd(d + D.width), h = rd(d + D.height), stride = rd(d + D.stride);
+  const count = (ptr) => {
+    if (!ptr || ptr + stride * h * 4 > len) return -1;
+    let n = 0;
+    for (let y = 0; y < h; y++)
+      for (let x = 0, a = ptr + y * stride * 4; x < w; x++, a += 4)
+        if (dv.getUint32(a, true) & 0xffffff) n++;
+    return n;
+  };
+  const s0 = rd(d + D.screen0), s1 = rd(d + D.screen1);
+  const powcnt = rd(0x04000304);
+  console.log("[video] frame " + S.frames +
+    " | POWCNT1 " + hex(powcnt) + (powcnt & 1 ? " (LCD on)" : " (LCD OFF -> renderer outputs black)") +
+    " | DISPCNT A " + hex(rd(0x04000000)) + " B " + hex(rd(0x04001000)) +
+    " | MASTER_BRIGHT A " + hex(rd(0x0400006c)) + " B " + hex(rd(0x0400106c)) +
+    " | IME " + hex(rd(0x04000208)) + " IE " + hex(rd(0x04000210)) +
+    " | " + w + "x" + h + " stride " + stride +
+    " | top " + hex(s0) + " non-black px " + count(s0) +
+    " | bottom " + hex(s1) + " non-black px " + count(s1));
+}
+
 
 function presentFrame() {
   if (!S.descAddr) return;
@@ -721,7 +838,7 @@ function presentFrame() {
       for (let x = 0; x < w; x++) {
         const px = S.dv.getUint32(src * 4, true);
         // 0x00RRGGBB -> canvas ABGR (little-endian RGBA)
-        out[dst++] = (0xff000000 | (px & 0xff0000) | (px & 0xff00) | (px >> 16)) >>> 0;
+        out[dst++] = (0xff000000 | ((px & 0xff) << 16) | (px & 0xff00) | ((px >>> 16) & 0xff)) >>> 0;
         src++;
       }
     }
@@ -776,29 +893,193 @@ function drainAudio() {
 
 // ---------- input ----------
 
-const keymap = {
-  KeyZ: NP_KEY.A, Enter: NP_KEY.A, Space: NP_KEY.A,
-  KeyX: NP_KEY.B, Backspace: NP_KEY.B,
-  KeyC: NP_KEY.X, KeyV: NP_KEY.Y,
-  ArrowLeft: NP_KEY.LEFT, KeyA: NP_KEY.LEFT,
-  ArrowRight: NP_KEY.RIGHT, KeyD: NP_KEY.RIGHT,
-  ArrowUp: NP_KEY.UP, KeyW: NP_KEY.UP,
-  ArrowDown: NP_KEY.DOWN, KeyS: NP_KEY.DOWN,
-  KeyQ: NP_KEY.L, KeyE: NP_KEY.R,
-  Escape: NP_KEY.START,
-  Tab: NP_KEY.SELECT, ShiftLeft: NP_KEY.SELECT, ShiftRight: NP_KEY.SELECT,
+const ACTIONS = [
+  ["UP", "Up"], ["DOWN", "Down"], ["LEFT", "Left"], ["RIGHT", "Right"],
+  ["A", "A"], ["B", "B"], ["X", "X"], ["Y", "Y"],
+  ["L", "L"], ["R", "R"], ["START", "Start"], ["SELECT", "Select"],
+];
+const ACTION_LABEL = Object.fromEntries(ACTIONS);
+const DEFAULT_BINDINGS = {
+  UP: ["ArrowUp", "KeyW"], DOWN: ["ArrowDown", "KeyS"],
+  LEFT: ["ArrowLeft", "KeyA"], RIGHT: ["ArrowRight", "KeyD"],
+  A: ["KeyZ", "Enter"], B: ["KeyX", "Backspace"], X: ["KeyC", null], Y: ["KeyV", null],
+  L: ["KeyQ", null], R: ["KeyE", null], START: ["Escape", null], SELECT: ["Tab", "ShiftLeft"],
+};
+const BINDINGS_STORAGE_KEY = "np4recomp.bindings.v1";
+const RESERVED_CODES = new Set(["F1"]);
+const KEY_NAMES = {
+  ArrowUp: "\u2191", ArrowDown: "\u2193", ArrowLeft: "\u2190", ArrowRight: "\u2192",
+  Escape: "Esc", Space: "Space", ShiftLeft: "L Shift", ShiftRight: "R Shift",
+  ControlLeft: "L Ctrl", ControlRight: "R Ctrl", AltLeft: "L Alt", AltRight: "R Alt",
+  MetaLeft: "L Meta", MetaRight: "R Meta", CapsLock: "Caps", Backquote: "`",
+  Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]", Backslash: "\\",
+  Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/",
+  NumpadEnter: "Num Enter",
 };
 
+function keyName(code) {
+  if (!code) return "";
+  if (KEY_NAMES[code]) return KEY_NAMES[code];
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit\d$/.test(code)) return code.slice(5);
+  if (code.startsWith("Numpad")) return "Num " + code.slice(6);
+  return code;
+}
+
+function loadBindings() {
+  const b = structuredClone(DEFAULT_BINDINGS);
+  try {
+    const saved = JSON.parse(localStorage.getItem(BINDINGS_STORAGE_KEY) || "null");
+    if (saved && typeof saved === "object") {
+      for (const [a] of ACTIONS) {
+        const v = saved[a];
+        if (Array.isArray(v) && v.length === 2) {
+          b[a] = v.map((c) => (typeof c === "string" && c.length < 40 && !RESERVED_CODES.has(c) ? c : null));
+        }
+      }
+    }
+  } catch { /* unreadable storage: keep defaults */ }
+  return b;
+}
+
+let bindings = loadBindings();
+let keymap = {};
+let capture = null;  // { action, slot } while waiting for a key press
+
+function rebuildKeymap() {
+  keymap = {};
+  for (const [a] of ACTIONS) for (const c of bindings[a]) if (c) keymap[c] = (keymap[c] || 0) | NP_KEY[a];
+  S.keys = 0;
+}
+
+function renderHint() {
+  const hint = $("ctlHint");
+  if (!hint) return;
+  const keysFor = (a) => bindings[a].filter(Boolean).map(keyName).join(" / ") || "unbound";
+  const dirs = ["UP", "DOWN", "LEFT", "RIGHT"];
+  const dpadRows = [0, 1]
+    .filter((slot) => dirs.some((d) => bindings[d][slot]))
+    .map((slot) => dirs.map((d) => keyName(bindings[d][slot]) || "-").join(" "));
+  const parts = [["D-pad", dpadRows.join(" / ") || "unbound"]];
+  for (const a of ["A", "B", "X", "Y", "L", "R", "START", "SELECT"]) parts.push([ACTION_LABEL[a], keysFor(a)]);
+  parts.push(["Stylus", "mouse on the bottom screen"]);
+  hint.replaceChildren();
+  parts.forEach(([label, keys], i) => {
+    if (i) hint.append(" \u00b7 ");
+    const b = document.createElement("b");
+    b.textContent = label;
+    hint.append(b, " " + keys);
+  });
+}
+
+function renderKeysDialog() {
+  const grid = $("keysGrid");
+  if (!grid) return;
+  grid.replaceChildren();
+  for (const text of ["Button", "Key", "Alternate"]) {
+    const h = document.createElement("span");
+    h.className = "head";
+    h.textContent = text;
+    grid.append(h);
+  }
+  for (const [a, label] of ACTIONS) {
+    const name = document.createElement("span");
+    name.className = "act";
+    name.textContent = label;
+    grid.append(name);
+    for (let slot = 0; slot < 2; slot++) {
+      const code = bindings[a][slot];
+      const slotName = slot ? "alternate" : "primary";
+      const listening = !!capture && capture.action === a && capture.slot === slot;
+      const wrap = document.createElement("div");
+      wrap.className = "slot";
+      const kb = document.createElement("button");
+      kb.type = "button";
+      kb.className = "key" + (listening ? " listening" : "");
+      kb.dataset.action = a;
+      kb.dataset.slot = slot;
+      kb.textContent = listening ? "Press a key\u2026" : (keyName(code) || "\u2014");
+      kb.setAttribute("aria-label", `${label} ${slotName} key: ${listening ? "waiting for a key press" : (keyName(code) || "unbound")}`);
+      kb.addEventListener("click", () => {
+        capture = listening ? null : { action: a, slot };
+        setKeysMsg(capture ? `Press a key for ${label}. Click the slot again to cancel.` : "");
+        renderKeysDialog();
+        focusSlot(a, slot);
+      });
+      const clr = document.createElement("button");
+      clr.type = "button";
+      clr.className = "clr";
+      clr.textContent = "\u00d7";
+      clr.disabled = !code;
+      clr.setAttribute("aria-label", `Clear ${label} ${slotName} key`);
+      clr.addEventListener("click", () => {
+        bindings[a][slot] = null;
+        capture = null;
+        commitBindings();
+        setKeysMsg(`${label} ${slotName} key cleared.`);
+        focusSlot(a, slot);
+      });
+      wrap.append(kb, clr);
+      grid.append(wrap);
+    }
+  }
+}
+
+function focusSlot(action, slot) {
+  const el = document.querySelector(`#keysGrid .key[data-action="${action}"][data-slot="${slot}"]`);
+  if (el) el.focus();
+}
+function setKeysMsg(text) { const m = $("keysMsg"); if (m) m.textContent = text; }
+
+function commitBindings() {
+  try { localStorage.setItem(BINDINGS_STORAGE_KEY, JSON.stringify(bindings)); } catch { /* storage unavailable */ }
+  rebuildKeymap();
+  renderHint();
+  renderKeysDialog();
+}
+
+function bindCapturedKey(code) {
+  const { action, slot } = capture;
+  capture = null;
+  let movedFrom = null;
+  for (const [a] of ACTIONS) {
+    bindings[a] = bindings[a].map((c, i) => {
+      if (c === code && !(a === action && i === slot)) { movedFrom = a; return null; }
+      return c;
+    });
+  }
+  bindings[action][slot] = code;
+  commitBindings();
+  setKeysMsg(movedFrom && movedFrom !== action
+    ? `${keyName(code)} is now ${ACTION_LABEL[action]} (removed from ${ACTION_LABEL[movedFrom]}).`
+    : `${keyName(code)} is now ${ACTION_LABEL[action]}.`);
+  focusSlot(action, slot);
+}
+
+const dlgKeys = $("dlgKeys");
+
 document.addEventListener("keydown", (e) => {
+  if (capture) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (RESERVED_CODES.has(e.code)) { setKeysMsg(`${e.code} is reserved for in-game save.`); return; }
+    bindCapturedKey(e.code);
+    return;
+  }
   if (e.repeat) return;
   if (e.code === "F1") { e.preventDefault(); quickSave(); return; }
+  if ((dlg && dlg.open) || (dlgKeys && dlgKeys.open)) return;
   const k = keymap[e.code];
   if (k) { S.keys |= k; e.preventDefault(); }
-});
+}, true);
 document.addEventListener("keyup", (e) => {
   const k = keymap[e.code];
   if (k) S.keys &= ~k;
 });
+window.addEventListener("blur", () => { S.keys = 0; });
+
+rebuildKeymap();
+renderHint();
 
 function canvasPos(e) {
   const r = canvas.getBoundingClientRect();
@@ -918,7 +1199,7 @@ function pickFile(ext, cb) {
 
 async function loadCoreFile(f) {
   try {
-    const bytes = new Uint8Array(await f.arrayBuffer());
+    const bytes = withStackPointerExport(new Uint8Array(await f.arrayBuffer()));
     S.coreBytes = bytes;
     S.compiled = await WebAssembly.compile(bytes);
     btn.rom.disabled = false;
@@ -985,6 +1266,24 @@ $("optScale").addEventListener("input", (e) => {
 $("optText").addEventListener("change", (e) => {
   S.opts[NP_OPT.TEXT_INSTANT] = e.target.checked ? 1 : 0;
 });
+$("optDiag").addEventListener("change", (e) => { S.diag = e.target.checked; });
+
+$("btnKeys").addEventListener("click", () => {
+  capture = null;
+  S.keys = 0;
+  setKeysMsg("");
+  renderKeysDialog();
+  dlgKeys.showModal();
+});
+$("keysClose").addEventListener("click", () => dlgKeys.close());
+$("keysReset").addEventListener("click", () => {
+  bindings = structuredClone(DEFAULT_BINDINGS);
+  capture = null;
+  commitBindings();
+  setKeysMsg("Controls reset to defaults.");
+});
+dlgKeys.addEventListener("cancel", (e) => { if (capture) e.preventDefault(); });
+dlgKeys.addEventListener("close", () => { capture = null; S.keys = 0; });
 
 // ---------- startup ----------
 
